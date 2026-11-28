@@ -103,6 +103,11 @@ async function n8n(method,path,body){
 }
 const shape=w=>({name:w.name,nodes:w.nodes,connections:w.connections,settings:w.settings||{},...(w.staticData?{staticData:w.staticData}:{})});
 const fingerprint=w=>hash(shape(w));
+// Keep legacy fingerprints for staged approvals. Compare saved JSON semantically,
+// ignoring object key order only; arrays, credentials and parameters remain strict.
+const canonical=v=>Array.isArray(v)?v.map(canonical):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().filter(k=>v[k]!==undefined).map(k=>[k,canonical(v[k])])):v;
+export const workflowEquivalent=(a,b)=>JSON.stringify(canonical(shape(a)))===JSON.stringify(canonical(shape(b)));
+const differingSections=(a,b)=>Object.keys({...shape(a),...shape(b)}).filter(k=>JSON.stringify(canonical(shape(a)[k]))!==JSON.stringify(canonical(shape(b)[k])));
 const version=w=>String(w.versionId||w.updatedAt||'');
 const credentialSignature=n=>hash(n.credentials||{});
 const sensitiveKey=/^(authorization|api[-_]?key|access[-_]?token|refresh[-_]?token|password|client[-_]?secret|secret|private[-_]?key)$/i;
@@ -206,30 +211,41 @@ async function callTool(name,args){
   const lockedRows=await store('ls_n8n_change_sets','id=eq.'+q(s.id)+'&status=eq.'+expectedStatus,'PATCH',{status:locked,updated_at:new Date().toISOString()});
   if(lockedRows.length!==1)throw Error('Change set is already being processed');
   const desired=decrypt(commit?s.candidate_cipher:s.backup_cipher);
+  let phase='save',saved;
   try{
    await n8n('PUT','workflows/'+s.workflow_id,desired);
-   const saved=await n8n('GET','workflows/'+s.workflow_id);
-   const desiredHash=hash(desired),savedHash=fingerprint(saved);
-   if(savedHash!==desiredHash)throw Error('Post-save verification mismatch');
+   phase='verify';
+   saved=await n8n('GET','workflows/'+s.workflow_id);
+   if(!workflowEquivalent(saved,desired)||saved.active!==live.active)throw Error('Post-save verification mismatch');
+   const savedHash=fingerprint(saved);
+   phase='record';
    await store('ls_n8n_change_sets','id=eq.'+q(s.id),'PATCH',{status:commit?'deployed':'rolled_back',updated_at:new Date().toISOString(),...(commit?{deployed_hash:savedHash,deployed_version:version(saved)}:{})});
    await audit(commit?'DEPLOYED':'ROLLED_BACK',s.workflow_id,s.id,{savedHash,version:version(saved)});
    return {status:commit?'DEPLOYED_VERIFIED':'ROLLED_BACK_VERIFIED',workflowId:s.workflow_id,changeSetId:s.id,versionId:version(saved),fingerprint:savedHash,active:saved.active,note:'No activation or execution was requested.'};
   }catch(e){
+   const diagnostic={phase,httpStatus:Number(String(e?.message||'').match(/HTTP (\d{3})/)?.[1])||null,sections:saved?differingSections(saved,desired):[],activationMismatch:saved?saved.active!==live.active:false};
+   if(phase==='record'){
+    console.error('n8n deployment bookkeeping failed',s.id,diagnostic);
+    throw Error('Workflow saved and verified, but deployment bookkeeping failed. Manual review required; do not retry.');
+   }
    let restored=false;
    if(commit){
     try{
      const current=await n8n('GET','workflows/'+s.workflow_id);
-     if(fingerprint(current)!==s.baseline_hash){
-      const backup=decrypt(s.backup_cipher);
+     const backup=decrypt(s.backup_cipher);
+     if(!workflowEquivalent(current,backup)){
+      // Do not overwrite an unrecognized concurrent or partially applied edit.
+      if(!workflowEquivalent(current,desired)||current.active!==live.active)throw Error('Unrecognized live state');
       await n8n('PUT','workflows/'+s.workflow_id,backup);
       const checked=await n8n('GET','workflows/'+s.workflow_id);
-      restored=fingerprint(checked)===s.baseline_hash;
-     }else restored=true;
-    }catch{}
+      restored=workflowEquivalent(checked,backup)&&checked.active===live.active;
+     }else restored=current.active===live.active;
+    }catch(rollbackError){diagnostic.rollbackFailed=true;diagnostic.rollbackHttpStatus=Number(String(rollbackError?.message||'').match(/HTTP (\d{3})/)?.[1])||null;}
    }
    await store('ls_n8n_change_sets','id=eq.'+q(s.id),'PATCH',{status:commit?(restored?'failed_restored':'failed_review_required'):'rollback_failed_review_required',updated_at:new Date().toISOString()});
-   await audit('DEPLOYMENT_ERROR',s.workflow_id,s.id,{restored,operation:commit?'deploy':'rollback'});
-   throw Error('Save or verification failed. '+(restored?'Original backup restored.':'Manual administrator review required; do not retry blindly.'));
+   console.error('n8n deployment failed',s.id,diagnostic);
+   await audit('DEPLOYMENT_ERROR',s.workflow_id,s.id,{restored,operation:commit?'deploy':'rollback',...diagnostic});
+   throw Error('Save or verification failed at '+phase+(diagnostic.httpStatus?' (HTTP '+diagnostic.httpStatus+')':'')+(diagnostic.sections.length?' — differing sections: '+diagnostic.sections.join(', '):'')+'. '+(restored?'Original backup restored.':'Manual administrator review required; do not retry blindly.'));
   }
  }
  throw Error('Unknown tool');
