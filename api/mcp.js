@@ -161,7 +161,50 @@ async function bearer(req){
  const rows=await store('ls_mcp_tokens','select=access_hash,expires_at,revoked_at&access_hash=eq.'+q(hash(token))+'&limit=1');
  return rows.length===1&&!rows[0].revoked_at&&Date.parse(rows[0].expires_at)>Date.now();
 }
+
+ // Execution inspection intentionally returns allowlisted metadata only.
+ const executionId=id=>typeof id==='string'&&/^[0-9]{1,30}$/.test(id);
+ const safeTime=v=>typeof v==='string'&&Number.isFinite(Date.parse(v))?new Date(v).toISOString():null;
+ const safeStatus=v=>['success','error','waiting','running','new','canceled','crashed','unknown'].includes(v)?v:'unknown';
+ const executionSummary=e=>({id:executionId(String(e.id))?String(e.id):null,workflowId:workflowId(e.workflowId)?e.workflowId:null,status:safeStatus(e.status),finished:e.finished===true,startedAt:safeTime(e.startedAt),stoppedAt:safeTime(e.stoppedAt)});
+ function errorSummary(e){
+  if(!e||typeof e!=='object')return null;
+  const raw=String(e.httpCode||e.statusCode||e.context?.httpCode||e.message||'');
+  const match=raw.match(/^(\d{3})$|\bHTTP\s+(\d{3})\b/i);
+  const code=Number(match?.[1]||match?.[2]);
+  return {httpStatus:code>=400&&code<=599?code:null,category:['NodeApiError','NodeOperationError','ExpressionError'].includes(e.name)?e.name:'ExecutionError'};
+ }
+ async function executionRead(name,args){
+  if(!workflowId(args.workflowId))throw Error('Invalid workflow ID');
+  if(name==='n8n_list_executions'){
+   const limit=args.limit??10;
+   if(!Number.isInteger(limit)||limit<1||limit>25)throw Error('Invalid limit');
+   const p=new URLSearchParams({workflowId:args.workflowId,limit:String(limit),includeData:'false'});
+   const data=await n8n('GET','executions?'+p);
+   if(!Array.isArray(data.data))throw Error('Unexpected execution list response');
+   return {executions:data.data.filter(e=>e.workflowId===args.workflowId).map(executionSummary),hasMore:!!data.nextCursor};
+  }
+  if(!executionId(args.executionId))throw Error('Invalid execution ID');
+  const e=await n8n('GET','executions/'+args.executionId+'?includeData=true');
+  if(e.workflowId!==args.workflowId||String(e.id)!==args.executionId)throw Error('Execution identity mismatch');
+  const rd=e.data?.resultData;
+  const graph=await n8n('GET','workflows/'+args.workflowId);
+  const names=new Set((graph.nodes||[]).map(n=>n.name));
+  const nodes=Object.entries(rd?.runData||{}).filter(([name,runs])=>names.has(name)&&Array.isArray(runs)).map(([name,runs])=>({name,runs:runs.slice(0,20).map(run=>({status:safeStatus(run.executionStatus),error:errorSummary(run.error),outputs:(run.data?.main||[]).map(items=>Array.isArray(items)?{count:items.length,errorItems:items.filter(i=>i?.json?.error!=null).length,httpStatuses:items.slice(0,50).map(i=>errorSummary(typeof i?.json?.error==='object'?i.json.error:{message:i?.json?.error} )?.httpStatus).filter(Boolean)}:{count:0,errorItems:0,httpStatuses:[]})})),truncated:runs.length>20}));
+  const summary={...executionSummary(e),lastNode:names.has(rd?.lastNodeExecuted)?rd.lastNodeExecuted:null,error:errorSummary(rd?.error),nodes};
+  if(name==='n8n_get_execution_errors')return {...summary,nodes:nodes.filter(n=>n.runs.some(r=>r.error||r.outputs.some(o=>o.errorItems)))};
+  if(name==='n8n_get_node_output'){
+   if(typeof args.nodeName!=='string'||!names.has(args.nodeName))throw Error('Unknown node');
+   return {...executionSummary(e),node:nodes.find(n=>n.name===args.nodeName)||null,note:'Output counts and error metadata only; raw payloads are not exposed.'};
+  }
+  return summary;
+ }
+
 const toolDefs=[
+{"name":"n8n_list_executions","description":"List recent executions for one workflow; read-only metadata.","inputSchema":{"type":"object","properties":{"workflowId":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":25}},"required":["workflowId"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false}},
+{"name":"n8n_get_execution","description":"Inspect execution node statuses and output counts; no raw payloads.","inputSchema":{"type":"object","properties":{"workflowId":{"type":"string"},"executionId":{"type":"string"}},"required":["workflowId","executionId"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false}},
+{"name":"n8n_get_execution_errors","description":"Inspect failed nodes and HTTP status metadata; no raw errors.","inputSchema":{"type":"object","properties":{"workflowId":{"type":"string"},"executionId":{"type":"string"}},"required":["workflowId","executionId"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false}},
+{"name":"n8n_get_node_output","description":"Inspect one node output counts and error metadata; no raw payloads.","inputSchema":{"type":"object","properties":{"workflowId":{"type":"string"},"executionId":{"type":"string"},"nodeName":{"type":"string"}},"required":["workflowId","executionId","nodeName"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false}},
  {name:'n8n_list_workflows',description:'List n8n workflows. Read-only; no parameters or credentials.',inputSchema:{type:'object',properties:{},additionalProperties:false}},
  {name:'n8n_inspect_workflow',description:'Read sanitized workflow graph and configuration for editing. Credential objects and known secret fields are removed; avoid requesting confidential data unnecessarily.',inputSchema:{type:'object',properties:{workflowId:{type:'string'}},required:['workflowId'],additionalProperties:false}},
  {name:'n8n_stage_update',description:'Stage a candidate workflow, create an encrypted restorable live backup, and report a diff. NEVER deploys or activates. Use current live workflow ID and complete candidate nodes/connections. No paid runs.',inputSchema:{type:'object',properties:{workflowId:{type:'string'},candidate:{type:'object'}},required:['workflowId','candidate'],additionalProperties:false}},
@@ -170,6 +213,7 @@ const toolDefs=[
  {name:'n8n_list_changes',description:'List recent deployment stage IDs and statuses without exposing workflow configurations or backups.',inputSchema:{type:'object',properties:{},additionalProperties:false}}
 ];
 async function callTool(name,args){
+ if(["n8n_list_executions","n8n_get_execution","n8n_get_execution_errors","n8n_get_node_output"].includes(name))return executionRead(name,args);
  if(name==='n8n_list_workflows'){
   const data=await n8n('GET','workflows?limit=100');
   return {workflows:(data.data||[]).map(w=>({id:w.id,name:w.name,active:w.active,updatedAt:w.updatedAt,versionId:w.versionId})),hasMore:!!data.nextCursor};
@@ -356,7 +400,7 @@ export default async function handler(req,res){
   const b=reqBody(req);
   if(b.jsonrpc!=='2.0'||typeof b.method!=='string')return json(res,400,{jsonrpc:'2.0',id:b.id??null,error:{code:-32600,message:'Invalid JSON-RPC request'}});
   const response=(result)=>json(res,200,{jsonrpc:'2.0',id:b.id,result});
-  if(b.method==='initialize')return response({protocolVersion:'2025-03-26',capabilities:{tools:{listChanged:false}},serverInfo:{name:'LoveSpain Secure n8n Manager',version:'1.0.0'}});
+  if(b.method==='initialize')return response({protocolVersion:'2025-03-26',capabilities:{tools:{listChanged:false}},serverInfo:{name:'LoveSpain Secure n8n Manager',version:'1.1.0'}});
   if(b.method==='notifications/initialized')return json(res,202,{});
   if(b.method==='ping')return response({});
   if(b.method==='tools/list')return response({tools:toolDefs});
