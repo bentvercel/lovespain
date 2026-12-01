@@ -79,6 +79,20 @@ if(action==='package_register'&&method==='POST'){
  let existing=(await db(filter))[0];if(!existing){try{existing=(await db('ls_exact_packages','POST',row))[0]}catch{existing=(await db(filter))[0];if(!existing)throw Error('Package registration failed')}}
  return send(res,200,{packageId:existing.id,packageHash:hash,publicationAllowed:false});
 }
+if(action==='package_verified'&&method==='GET'){
+ if(!process.env.INGEST_TOKEN||!equal(req.headers.authorization,'Bearer '+process.env.INGEST_TOKEN))return send(res,401,{error:'Unauthorized'});
+ const id=route.searchParams.get('id')||'';
+ if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))return send(res,400,{error:'Invalid package ID'});
+ const p=(await db('ls_exact_packages?id=eq.'+id+'&select=*,ls_exact_package_decisions(*)'))[0];
+ if(!p)return send(res,404,{error:'Package not found'});
+ const c=(await db('ls_campaigns?id=eq.'+encodeURIComponent(p.campaign_id)))[0];
+ const canon=v=>Array.isArray(v)?v.map(canon):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,canon(v[k])])):v;
+ const hash=sha(canon({payload:p.payload,mediaManifest:p.media_manifest}));
+ const d=Array.isArray(p.ls_exact_package_decisions)?p.ls_exact_package_decisions[0]:p.ls_exact_package_decisions;
+ const current=!!c&&c.revision===p.campaign_revision&&c.content_hash===p.content_hash&&c.development_id===p.development_id&&hash===p.package_hash&&Array.isArray(c.assets)&&c.assets.length>0&&c.assets.every(a=>a.status==='approved');
+ const approved=current&&d?.reviewer==='Bent'&&!!d.approved_at;
+ return send(res,200,{packageId:p.id,packageHash:p.package_hash,campaignId:p.campaign_id,developmentId:p.development_id,contentHash:p.content_hash,campaignRevision:p.campaign_revision,approvalVerified:approved,approvalStatus:!current?'stale':approved?'approved':'pending',approvalDecision:approved?{reviewerId:d.reviewer,approvedAt:d.approved_at}:null,payload:approved?p.payload:null,mediaManifest:approved?p.media_manifest:null,publicationAllowed:false});
+}
 if(action==='verified'&&method==='GET'){
  if(!process.env.INGEST_TOKEN||!equal(req.headers.authorization,'Bearer '+process.env.INGEST_TOKEN))return send(res,401,{error:'Unauthorized'});
  const q=new URL(req.url,'http://local').searchParams;const row=(await db('ls_campaigns?id=eq.'+encodeURIComponent(q.get('id')||'')))[0];if(!row)return send(res,404,{error:'Campaign not found'});
