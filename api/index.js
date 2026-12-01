@@ -66,6 +66,33 @@ if(action==='ingest'&&method==='POST'){
  if(old){const rows=await db('ls_campaigns?id=eq.'+encodeURIComponent(id)+'&revision=eq.'+old.revision,'PATCH',row);if(!rows.length)return send(res,409,{error:'Content changed concurrently; retry ingest'});}else await db('ls_campaigns','POST',row);
  return send(res,200,{id,revision:row.revision,contentHash});
 }
+if(action==='package_register'&&method==='POST'){
+ if(!process.env.INGEST_TOKEN||!equal(req.headers.authorization,'Bearer '+process.env.INGEST_TOKEN))return send(res,401,{error:'Unauthorized'});
+ const p=b.payload,m=b.mediaManifest;
+ if(!b.campaignId||!b.developmentId||!b.contentHash||!Number.isInteger(b.campaignRevision)||!p||p.draft!==false||p.autoPublish!==true||!Array.isArray(p.providers)||p.providers.length!==1||!['facebook','instagram','tiktok'].includes(p.providers[0]?.network)||typeof p.text!=='string'||!p.text.trim()||!p.publicationDate?.dateTime||p.publicationDate.timezone!=='Europe/Oslo'||!Array.isArray(p.media)||!p.media.length||!Array.isArray(m)||m.length!==p.media.length||m.some((x,i)=>x.position!==i||x.normalizedUrl!==p.media[i]||!/^https:\/\//.test(x.normalizedUrl)||!Array.isArray(x.sourceFileIds)||!x.sourceFileIds.length))return send(res,400,{error:'Invalid package'});
+ const c=(await db('ls_campaigns?id=eq.'+encodeURIComponent(b.campaignId)))[0];
+ if(!c||c.development_id!==b.developmentId||c.content_hash!==b.contentHash||c.revision!==b.campaignRevision)return send(res,409,{error:'Stale campaign'});
+ const canon=v=>Array.isArray(v)?v.map(canon):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,canon(v[k])])):v;
+ const hash=sha(canon({payload:p,mediaManifest:m}));
+ const row={campaign_id:c.id,development_id:c.development_id,content_hash:c.content_hash,campaign_revision:c.revision,package_hash:hash,payload:p,media_manifest:m};
+ const filter='ls_exact_packages?campaign_id=eq.'+encodeURIComponent(c.id)+'&campaign_revision=eq.'+c.revision+'&package_hash=eq.'+hash;
+ let existing=(await db(filter))[0];if(!existing){try{existing=(await db('ls_exact_packages','POST',row))[0]}catch{existing=(await db(filter))[0];if(!existing)throw Error('Package registration failed')}}
+ return send(res,200,{packageId:existing.id,packageHash:hash,publicationAllowed:false});
+}
+if(action==='package_verified'&&method==='GET'){
+ if(!process.env.INGEST_TOKEN||!equal(req.headers.authorization,'Bearer '+process.env.INGEST_TOKEN))return send(res,401,{error:'Unauthorized'});
+ const id=route.searchParams.get('id')||'';
+ if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))return send(res,400,{error:'Invalid package ID'});
+ const p=(await db('ls_exact_packages?id=eq.'+id+'&select=*,ls_exact_package_decisions(*)'))[0];
+ if(!p)return send(res,404,{error:'Package not found'});
+ const c=(await db('ls_campaigns?id=eq.'+encodeURIComponent(p.campaign_id)))[0];
+ const canon=v=>Array.isArray(v)?v.map(canon):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,canon(v[k])])):v;
+ const hash=sha(canon({payload:p.payload,mediaManifest:p.media_manifest}));
+ const d=Array.isArray(p.ls_exact_package_decisions)?p.ls_exact_package_decisions[0]:p.ls_exact_package_decisions;
+ const current=!!c&&c.revision===p.campaign_revision&&c.content_hash===p.content_hash&&c.development_id===p.development_id&&hash===p.package_hash&&Array.isArray(c.assets)&&c.assets.length>0&&c.assets.every(a=>a.status==='approved');
+ const approved=current&&d?.reviewer==='Bent'&&!!d.approved_at;
+ return send(res,200,{packageId:p.id,packageHash:p.package_hash,campaignId:p.campaign_id,developmentId:p.development_id,contentHash:p.content_hash,campaignRevision:p.campaign_revision,approvalVerified:approved,approvalStatus:!current?'stale':approved?'approved':'pending',approvalDecision:approved?{reviewerId:d.reviewer,approvedAt:d.approved_at}:null,payload:approved?p.payload:null,mediaManifest:approved?p.media_manifest:null,publicationAllowed:false});
+}
 if(action==='verified'&&method==='GET'){
  if(!process.env.INGEST_TOKEN||!equal(req.headers.authorization,'Bearer '+process.env.INGEST_TOKEN))return send(res,401,{error:'Unauthorized'});
  const q=new URL(req.url,'http://local').searchParams;const row=(await db('ls_campaigns?id=eq.'+encodeURIComponent(q.get('id')||'')))[0];if(!row)return send(res,404,{error:'Campaign not found'});
@@ -73,6 +100,17 @@ if(action==='verified'&&method==='GET'){
  return send(res,200,{campaignId:row.id,developmentId:row.development_id,contentHash:row.content_hash,revision:row.revision,approvalStatus:approved?'approved':'pending',approvalVerified:approved,publicationAllowed:false,approvalDecision:{status:approved?'approved':'pending',reviewerId:approved?last?.actor:null,approvedAt:approved?last?.at:null,contentHash:row.content_hash},assets:row.assets,nextAction:'WORKFLOW_4_MUST_VERIFY_CURRENT_CONTENT_HASH'});
 }
 const user=session(req);if(!user)return send(res,401,{error:'Sign in required'});
+if(action==='package_list'&&method==='GET'){
+ const id=route.searchParams.get('id')||'';const c=(await db('ls_campaigns?id=eq.'+encodeURIComponent(id)))[0];if(!c)return send(res,404,{error:'Campaign not found'});
+ const packages=await db('ls_exact_packages?campaign_id=eq.'+encodeURIComponent(id)+'&campaign_revision=eq.'+c.revision+'&select=*,ls_exact_package_decisions(*)');
+ return send(res,200,{packages,revision:c.revision});
+}
+if(action==='package_approve'&&method==='POST'){
+ if(!equal(req.headers['x-csrf-token'],user.csrf))return send(res,403,{error:'Refresh session'});
+ if(!b.packageId||!b.packageHash||!Number.isInteger(b.revision))return send(res,400,{error:'Invalid approval'});
+ const result=await db('rpc/ls_review_exact_package','POST',{p_id:b.packageId,p_hash:b.packageHash,p_revision:b.revision,p_reviewer:user.reviewer});
+ return send(res,200,result);
+}
 // Reviewer-only diagnostics: statuses only; never send secrets or values.
 if(action==='mcp_diagnostics'&&method==='GET')return send(res,200,mcpConfigurationStatus());
 if(action==='mcp_oauth_diagnostics'&&method==='GET')return send(res,200,await mcpOAuthStatus());
