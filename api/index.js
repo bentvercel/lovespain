@@ -1,3 +1,5 @@
+import commandCenter from './command-center.js';
+import commandCenterPage from './command-center-page.js';
 import {createHmac,timingSafeEqual,randomBytes,createHash} from 'node:crypto';
 import {manageN8n} from './n8n-management.js';
 import mcpHandler, {mcpConfigurationStatus,mcpOAuthStatus} from './mcp.js';
@@ -34,6 +36,8 @@ try{
 // Some Vercel configurations route /api/mcp and OAuth discovery to the dashboard
 // entrypoint. Dispatch before reviewer session checks; MCP applies its own OAuth.
 const route=new URL(req.url,'http://local');
+if(['/command-center','/command-center.html','/api/command-center-page'].includes(route.pathname)||route.searchParams.get('action')==='command_center_page')return commandCenterPage(req,res);
+if(route.pathname==='/api/command-center'||route.searchParams.get('cc')==='1')return commandCenter(req,res);
 if(route.pathname==='/api/ghl-mcp')return ghlMcpHandler(req,res);
 if(route.pathname==='/.well-known/oauth-authorization-server/ghl'){req.url='/api/ghl-mcp?mode=oauth_metadata';return ghlMcpHandler(req,res);}
 if(route.pathname==='/.well-known/oauth-protected-resource/api/ghl-mcp'){req.url='/api/ghl-mcp?mode=protected_metadata';return ghlMcpHandler(req,res);}
