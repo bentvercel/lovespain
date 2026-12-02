@@ -21,11 +21,11 @@
   "rewrites": [
     {
       "source": "/command-center.html",
-      "destination": "/api/command-center-page"
+      "destination": "/api?action=command_center_page"
     },
     {
       "source": "/command-center",
-      "destination": "/api/command-center-page"
+      "destination": "/api?action=command_center_page"
     },
     {
       "source": "/.well-known/oauth-authorization-server/ghl",
@@ -50,6 +50,9 @@
   ],
   "functions": {
     "api/command-center-page.js": {
+      "includeFiles": "command-center.html"
+    },
+    "api/index.js": {
       "includeFiles": "command-center.html"
     }
   }
