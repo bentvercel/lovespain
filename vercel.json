@@ -20,6 +20,14 @@
   ],
   "rewrites": [
     {
+      "source": "/command-center.html",
+      "destination": "/api/command-center-page"
+    },
+    {
+      "source": "/command-center",
+      "destination": "/api/command-center-page"
+    },
+    {
       "source": "/.well-known/oauth-authorization-server/ghl",
       "destination": "/api/ghl-mcp?mode=oauth_metadata"
     },
@@ -39,5 +47,10 @@
       "source": "/.well-known/oauth-protected-resource/api/mcp",
       "destination": "/api/mcp?mode=protected_metadata"
     }
-  ]
+  ],
+  "functions": {
+    "api/command-center-page.js": {
+      "includeFiles": "command-center.html"
+    }
+  }
 }
