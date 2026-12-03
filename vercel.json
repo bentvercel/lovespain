@@ -53,7 +53,8 @@
       "includeFiles": "command-center.html"
     },
     "api/index.js": {
-      "includeFiles": "command-center.html"
+      "includeFiles": "command-center.html",
+      "maxDuration": 180
     }
   }
 }
