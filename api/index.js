@@ -107,7 +107,7 @@ if(action==='verified'&&method==='GET'){
  return send(res,200,{campaignId:row.id,developmentId:row.development_id,contentHash:row.content_hash,revision:row.revision,approvalStatus:approved?'approved':'pending',approvalVerified:approved,publicationAllowed:false,approvalDecision:{status:approved?'approved':'pending',reviewerId:approved?last?.actor:null,approvedAt:approved?last?.at:null,contentHash:row.content_hash},assets:row.assets,nextAction:'WORKFLOW_4_MUST_VERIFY_CURRENT_CONTENT_HASH'});
 }
 const user=session(req);if(!user)return send(res,401,{error:'Sign in required'});
-if(['typhoon_settings','typhoon_test','typhoon_search'].includes(action))return typhoon(req,res,action,b,user,send);
+if(['typhoon_settings','typhoon_test','typhoon_search','typhoon_transfer'].includes(action))return typhoon(req,res,action,b,user,send);
 if(action==='package_list'&&method==='GET'){
  const id=route.searchParams.get('id')||'';const c=(await db('ls_campaigns?id=eq.'+encodeURIComponent(id)))[0];if(!c)return send(res,404,{error:'Campaign not found'});
  const packages=await db('ls_exact_packages?campaign_id=eq.'+encodeURIComponent(id)+'&campaign_revision=eq.'+c.revision+'&select=*,ls_exact_package_decisions(*)');
